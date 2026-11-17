@@ -586,6 +586,93 @@ export function stripAcpTags(text: string, dropToolCallEmission = false, request
     }
     return out;
 }
+/** Apply the existing whole-text filter while carrying source boundaries through
+ * its deletions. Used only for a bounded deferred multipart response: offsets
+ * let the caller return each surviving character to its original part. */
+export function stripAcpTagsWithOffsets(text: string, sourceOffsets: readonly number[], dropToolCallEmission = false, requestText?: string): { text: string; offsets: number[] } {
+    let out = text;
+    const offsets = [...sourceOffsets];
+    const attested = laterChannelAttested(text);
+    let removals = 0;
+    const remove = (ranges: { start: number; end: number }[]) => {
+        if (ranges.length === 0) return;
+        removals += ranges.length;
+        if (removals > 4096) throw new Error("multipart filter removal limit exceeded");
+        const pieces: string[] = [];
+        let at = 0;
+        for (const { start, end } of ranges) {
+            pieces.push(out.slice(at, start));
+            at = end;
+        }
+        pieces.push(out.slice(at));
+        for (let i = 0; i < offsets.length; i++) {
+            const old = offsets[i]!;
+            let removed = 0;
+            for (const { start, end } of ranges) {
+                if (old <= start) break;
+                removed += Math.min(old, end) - start;
+                if (old < end) break;
+            }
+            offsets[i] = old - removed;
+        }
+        out = pieces.join("");
+    };
+    const replace = (pattern: RegExp) => {
+        const re = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g");
+        const ranges: { start: number; end: number }[] = [];
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(out)) !== null) {
+            if (!m[0].length) throw new Error("multipart filter matched an empty span");
+            ranges.push({ start: m.index, end: m.index + m[0].length });
+            if (!pattern.global) break;
+            if (ranges.length + removals > 4096) throw new Error("multipart filter removal limit exceeded");
+        }
+        remove(ranges);
+    };
+    for (let pass = 0; pass < STRIP_PASS_CAP; pass++) {
+        const before = out;
+        let field = out;
+        if (dropToolCallEmission) {
+            const span = toolCallEmissionSpan(out);
+            if (span !== null && !emissionEchoesRequest(out.slice(span.start, span.end), requestText)) {
+                remove([{ start: 0, end: span.end }]);
+                field = out;
+            }
+        }
+        for (;;) {
+            const span = wrappedSpan(out);
+            if (span === null) break;
+            remove([span]);
+        }
+        replace(new RegExp(PAIRED.source, "g"));
+        const orphans = orphanCloseSpans(out);
+        for (let i = orphans.length - 1; i >= 0; i--) {
+            const span = orphans[i]!;
+            const pre = out.slice(0, span.start);
+            const match = ORPHAN_RUN_BEFORE.exec(pre);
+            if (match) {
+                const removal = { start: pre.length - match[0].length, end: span.end };
+                remove([removal]);
+            }
+        }
+        replace(new RegExp(PAIRED.source, "g"));
+        for (const pattern of [DEGEN_PAIR, new RegExp(SELF_CLOSE.source, "g"), new RegExp(LONE_OPEN.source, "g"), new RegExp(MANGLED_OPEN.source, "g"), new RegExp(LONE_CLOSE.source, "g")]) replace(pattern);
+        if (attested || out !== field) replace(new RegExp(DEAD_REF_CLOSE.source, "g"));
+        for (const pattern of [new RegExp(TRUNC_OPEN.source), new RegExp(TRUNC_CLOSE.source), new RegExp(TRUNC_REF_CLOSE.source), MARKER_LINE]) replace(pattern);
+        for (;;) {
+            const span = nextChainSpan(out);
+            if (span === null) break;
+            remove([span]);
+        }
+        const cut = headBlockCut(out);
+        if (cut >= 0) remove([{ start: cut, end: out.length }]);
+        // This guard prevents a future change to the canonical filter from
+        // silently assigning text to the wrong content part.
+        if (out !== stripPass(before, dropToolCallEmission, requestText, attested)) throw new Error("multipart filter attribution mismatch");
+        if (out === before) break;
+    }
+    return { text: out, offsets };
+}
 
 /** Whole-text echo normalization for parity judges (the invariant judge,
  * #3938 PR-D): apply the SAME artifact set the outbound stream filters strip,

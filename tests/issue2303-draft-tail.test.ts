@@ -234,6 +234,8 @@ function responsesDraftTailTurn(responseId = "resp_1", itemId = "item_1", status
         sse("response.content_part.added", { type: "response.content_part.added", item_id: itemId, output_index: 0, part: { type: "output_text", text: "" } }),
         sse("response.output_text.delta", { type: "response.output_text.delta", item_id: itemId, output_index: 0, delta: text }),
         sse("response.output_text.done", { type: "response.output_text.done", item_id: itemId, output_index: 0, text }),
+        sse("response.content_part.done", { type: "response.content_part.done", item_id: itemId, output_index: 0, part: { type: "output_text", text } }),
+        sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: itemId, type: "message", content: [{ type: "output_text", text }] } }),
         sse(status === "completed" ? "response.completed" : "response.failed", {
             type: status === "completed" ? "response.completed" : "response.failed",
             response: { id: responseId, status, output: [{ id: itemId, type: "message", content: [{ type: "output_text", text }] }] },
@@ -248,6 +250,7 @@ function responsesProseTurn(text: string, responseId = "resp_2", itemId = "item_
         sse("response.content_part.added", { type: "response.content_part.added", item_id: itemId, output_index: 0, part: { type: "output_text", text: "" } }),
         sse("response.output_text.delta", { type: "response.output_text.delta", item_id: itemId, output_index: 0, delta: text }),
         sse("response.output_text.done", { type: "response.output_text.done", item_id: itemId, output_index: 0, text }),
+        sse("response.content_part.done", { type: "response.content_part.done", item_id: itemId, output_index: 0, part: { type: "output_text", text } }),
         sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: itemId, type: "message", content: [{ type: "output_text", text }] } }),
         sse("response.completed", { type: "response.completed", response: { id: responseId, status: "completed", output: [{ id: itemId, type: "message", content: [{ type: "output_text", text }] }] } }),
     ];
@@ -268,10 +271,11 @@ test("#2303 responses: draft-tail completed turn spends the continuation nudge o
     const text = out.join("");
     assert.equal(calls, 1, "exactly one re-issue");
     assert.ok(responsesDeltas(text).includes(DRAFT_BODY), "the first attempt's draft still reaches the client");
-    assert.ok(responsesDeltas(text).endsWith("recovered after the nudge"), "the retry's prose appends to the same item");
+    assert.ok(responsesDeltas(text).endsWith("recovered after the nudge"), "the retry's prose follows the draft");
     assert.equal((text.match(/"type":"response\.created"/g) ?? []).length, 1, "the retry does not open a second response");
     assert.equal((text.match(/"type":"response\.completed"/g) ?? []).length, 1, "one turn, one terminal");
-    assert.ok(!text.includes("item_2") && !text.includes("resp_2"), `the retry's ids are rewritten onto the client's, got: ${text}`);
+    assert.ok(text.includes('"item_id":"item_2","output_index":1'), `the retry keeps its own item id and follows the draft, got: ${text}`);
+    assert.ok(!text.includes("resp_2"), "the retry continues the first response");
 });
 
 test("#2303 responses: a draft-tail turn WITH a function call is NOT retried", async () => {

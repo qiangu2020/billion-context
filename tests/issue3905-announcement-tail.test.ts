@@ -253,10 +253,17 @@ test("#3905 responses: bare-announcement completed turn spends the continuation 
     const text = out.join("");
     assert.equal(calls, 1, "exactly one re-issue");
     assert.ok(responsesDeltas(text).includes(ANNOUNCE_STUB), "the first attempt's stub still reaches the client");
-    assert.ok(responsesDeltas(text).endsWith("recovered after the nudge"), "the retry's prose appends to the same item");
+    assert.ok(responsesDeltas(text).endsWith("recovered after the nudge"), "the retry's prose appends to the same response");
     assert.equal((text.match(/"type":"response\.created"/g) ?? []).length, 1, "the retry does not open a second response");
     assert.equal((text.match(/"type":"response\.completed"/g) ?? []).length, 1, "one turn, one terminal");
-    assert.ok(!text.includes("item_2") && !text.includes("resp_2"), `the retry's ids are rewritten onto the client's, got: ${text}`);
+    const events = text.split("\n").filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(6)));
+    const added = events.filter((event) => event.type === "response.output_item.added");
+    const done = events.filter((event) => event.type === "response.output_item.done");
+    const terminal = events.find((event) => event.type === "response.completed");
+    assert.deepEqual(added.map((event) => [event.output_index, event.item.id]), [[0, "item_1"], [1, "item_2"]]);
+    assert.deepEqual(done.map((event) => [event.output_index, event.item.id]), [[0, "item_1"], [1, "item_2"]]);
+    assert.equal(terminal.response.id, "resp_1");
+    assert.deepEqual(terminal.response.output.map((item: { id: string }) => item.id), ["item_1", "item_2"]);
     assert.ok(logs.some((l) => l.includes("#3905")), `the distinct #3905 log line fired, got: ${JSON.stringify(logs)}`);
 });
 

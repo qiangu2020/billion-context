@@ -20,7 +20,7 @@ import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAcpTagsWithOffsets, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { ccrEnabled, ccrLoopConfig, contentStoreOf, retrieveToolName } from "./store.js";
@@ -4356,11 +4356,8 @@ function googleFrameHasNonText(ev: Record<string, unknown>): boolean {
  * tool surface, so function_call events must reach the agent untouched — but
  * the model's *prose* can still echo ACP render tags (observed with omp/
  * qwen: tags flatten into standalone messages, get stamped with refs, replay,
- * and amplify). This pipe keeps every event byte-identical except
- * `response.output_text.delta`, whose delta text streams through the same
- * tag-echo state machine the compress loop uses. A held tail is flushed as a
- * final delta before the first done/completed event so the client's assembled
- * text never loses content.
+ *  and amplify). Text deltas are filtered per content part, and pending tails
+ *  are flushed before that part's done event without reordering done frames.
  *
  *  Also serves proxy-mode Responses SSE that skipped compress injection
  *  (#460, e.g. ACP_NO_INJECT_TOOL). Pass no session there — see
@@ -4370,8 +4367,8 @@ function googleFrameHasNonText(ev: Record<string, unknown>): boolean {
  *  reports a clean status with nothing visible — the echoed render tag was the
  *  only thing the model emitted, and the filter emptied it — the agent's own
  *  body is re-issued ONCE with a continuation nudge instead of leaving the host
- *  with an empty completed turn. The retry is reframed onto the ids the client
- *  already holds, so the client still sees one turn. */
+ *  with an empty completed turn. The retry continues the first response while
+ *  preserving its own item identities and lifecycles. */
 export async function pipePluginResponsesWithStrip(
     stream: ReadableStream<Uint8Array>,
     res: ServerResponse,
@@ -4435,15 +4432,70 @@ export async function pipePluginResponsesWithStrip(
     const onBiliDrop = (snippet: string) => {
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const tagFilter = composeStreamFilters(
-        composeStreamFilters(
-            createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
-            createMarkerLineFilter((snippet) => {
-                loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
-            }),
-        ),
-        createBiliArtifactFilter(onBiliDrop),
-    );
+    interface ResponsesTextStream {
+        filter: TagEchoFilter;
+        meta: Record<string, unknown>;
+        named: boolean;
+    }
+    // Ordinary parts keep independent filters. When an unresolved suffix ends
+    // a part, the bounded FIFO below resolves it against this message's later
+    // parts without attributing their text to the earlier part.
+    const textStreams = new Map<string, ResponsesTextStream>();
+    const textStreamKey = (ev: Record<string, unknown>) =>
+        JSON.stringify([ev["item_id"] ?? ev["output_index"] ?? 0, ev["content_index"] ?? 0]);
+    const partSeen = new Map<string, { raw: string; emitted: string }>();
+    const partFor = (ev: Record<string, unknown>) => {
+        const key = textStreamKey(ev);
+        let part = partSeen.get(key);
+        if (!part) { part = { raw: "", emitted: "" }; partSeen.set(key, part); }
+        return part;
+    };
+    interface DeferredFrame { raw: string; ev: Record<string, unknown>; cleanDelta?: string; tail?: string; tailKey?: string; }
+    interface DeferredParts { itemId: unknown; outputIndex: unknown; key: string; frames: DeferredFrame[]; bytes: number; }
+    // Bounds apply only after an unresolved suffix reaches part.done. Exceeding
+    // them is an explicit error: never leak the undecided suffix or drop prose.
+    const MAX_MULTIPART_BYTES = 1024 * 1024;
+    const MAX_MULTIPART_FRAMES = 4096;
+    let deferred: DeferredParts | undefined;
+    const replay: DeferredFrame[] = [];
+    const cleanItems = new Map<string, (string | undefined)[]>();
+    const itemKey = (id: unknown, index: unknown) => JSON.stringify(id ?? index ?? 0);
+    const textStreamFor = (ev: Record<string, unknown>, rawEvent: string): ResponsesTextStream => {
+        const key = textStreamKey(ev);
+        let stream = textStreams.get(key);
+        if (!stream) {
+            const meta: Record<string, unknown> = {};
+            for (const k of ["item_id", "output_index", "content_index"]) {
+                if (ev[k] !== undefined) meta[k] = ev[k];
+            }
+            stream = {
+                meta,
+                named: rawEvent.split("\n").some((line) => line.startsWith("event:")),
+                filter: composeStreamFilters(
+                    composeStreamFilters(
+                        createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
+                        createMarkerLineFilter((snippet) => {
+                            loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+                        }),
+                    ),
+                    createBiliArtifactFilter(onBiliDrop),
+                ),
+            };
+            textStreams.set(key, stream);
+        }
+        return stream;
+    };
+    const textStats = () => {
+        const result = { inputChars: 0, outputChars: 0, dropped: false, dropCount: 0 };
+        for (const { filter } of textStreams.values()) {
+            const s = filter.stats();
+            result.inputChars += s.inputChars;
+            result.outputChars += s.outputChars;
+            result.dropped ||= s.dropped;
+            result.dropCount += s.dropCount;
+        }
+        return result;
+    };
     // #673: turn-level observability for degenerate terminal turns.
     let sawFunctionCall = false;
     // #1685 witness feed: function_call items carry their name at
@@ -4467,23 +4519,16 @@ export async function pipePluginResponsesWithStrip(
      *  turn produced output, even when none survived to be visible. */
     let sawStrippedEcho = false;
     let responseStatus: string | undefined;
-    // Degenerate-turn retry (#732/#821 for this pipe). The first attempt's
-    // done-family events are HELD until its completion event decides the turn:
-    // released in place on a healthy turn, dropped whole when the retry takes
-    // over, so the client sees one turn carrying one set of ids. An opening
-    // output_item.added releases them early instead — clients require
-    // done(itemN) before added(itemN+1) (#1061) — so by the terminal only the
-    // last item's family can still be held.
+    // A retry appends its own item lifecycles instead of aliasing a message or
+    // tool call onto an unrelated first-attempt item.
     let degenerateRetried = false;
     let truncationRetried = false;
     let forwardedAny = false;
     let inRetry = false;
     /** Text the client actually assembled from this attempt's deltas. */
     let visibleTextChars = 0;
-    /** Of the visible text (deltas, flush tails, held done events), the prose
-     *  that is an ANSWER rather than reasoning or whitespace: the #2756 gate
-     *  tests this trimmed, while visibleTextChars/heldVisibleChars stay
-     *  byte-exact for observation. */
+    /** Visible answer prose from deltas, filter tails and done events. The
+     *  #2756 retry gate tests this trimmed, excluding reasoning/whitespace. */
     let answerProse = "";
     /** #1778: clean prose forwarded via the byte-identical fast path (never
      *  enters tagFilter, so stats().outputChars alone misses it). The
@@ -4495,15 +4540,17 @@ export async function pipePluginResponsesWithStrip(
     /** Post-filter prose for the once-per-request #361 tool-call-XML warn at
      *  stream end (#1368): warn only, never stripped. */
     let proseAcc = "";
-    /** Done-family events held for the attempt in flight. */
-    let heldEvents: string[] = [];
-    /** Text those held events would hand the client, post-strip. */
-    let heldVisibleChars = 0;
-    /** The ids the client already holds (first attempt), which the retry's own
-     *  created/added events are dropped in favour of. */
-    let heldItemId: unknown;
-    let heldOutputIndex: unknown;
+    /** Answer text carried by done-family events, post-strip. */
+    let doneVisibleChars = 0;
     let heldResponseId: unknown;
+    let firstOutput: unknown[] = [];
+    let firstOutputCount = 0;
+    let retrySequenceOffset: number | undefined;
+    let syntheticSequenceOffset = 0;
+    let lastWrittenSequence: number | undefined;
+    // Validate the original upstream sequence before any filtering or retry
+    // framing can suppress a frame. Synthetic downstream offsets are separate.
+    let lastUpstreamSequence: number | undefined;
     /** #2171 (responses twin of the chat pipe's helper): one-shot re-issue
      *  when the upstream stream dies having delivered NOTHING client-visible
      *  (only SSE keep-alive comments, which are protocol-invisible). The
@@ -4520,7 +4567,7 @@ export async function pipePluginResponsesWithStrip(
         // prose accumulated or held by the filters, no verbatim frame
         // forwarded, no partial SSE event left in the buffer.
         if (sawFunctionCall || sawReasoning || visibleTextChars > 0 || fastPathChars > 0 ||
-            proseAcc.length > 0 || heldEvents.length > 0 || heldVisibleChars > 0 ||
+            proseAcc.length > 0 || doneVisibleChars > 0 ||
             argStreams.size > 0 || responseStatus !== undefined || forwardedAny || buf.length > 0) return false;
         if (res.destroyed || res.writableEnded) return false;
         let next: ReadableStream<Uint8Array> | null = null;
@@ -4534,12 +4581,9 @@ export async function pipePluginResponsesWithStrip(
         truncationRetried = true;
         log?.("[plugin] upstream stream cut after headers with zero visible output; re-issuing the request once (#2171)");
         sawTerminal = false;
-        heldEvents = [];
-        heldVisibleChars = 0;
-        heldItemId = undefined;
-        heldOutputIndex = undefined;
+        doneVisibleChars = 0;
         heldResponseId = undefined;
-        tagFilter.flush();
+        for (const { filter } of textStreams.values()) filter.flush();
         try {
             await reader.cancel();
         } catch {
@@ -4547,15 +4591,37 @@ export async function pipePluginResponsesWithStrip(
         }
         reader = next.getReader();
         decoder = new TextDecoder("utf-8");
+        lastUpstreamSequence = undefined;
         buf = "";
         return true;
     };
-    const write = (s: string): Promise<void> => {
-        if (res.destroyed || res.writableEnded) return Promise.resolve();
+    const write = (s: string, synthetic = false): Promise<void> => {
+        if (res.destroyed || res.writableEnded || !s) return Promise.resolve();
+        // Extra deltas emitted for filter tails need their own sequence number.
+        // Shift all following original numbers by the same insertion count, so
+        // an upstream regression stays a regression rather than being hidden.
+        const frames = s.split("\n\n");
+        const mapped = frames.map((raw) => {
+            if (!raw) return raw;
+            const data = raw.split("\n").filter((line) => line.startsWith("data:"));
+            if (!data.length) return raw;
+            let ev: Record<string, unknown>;
+            try { ev = JSON.parse(data.map((line) => line.slice(5).replace(/^ /, "")).join("\n")) as Record<string, unknown>; }
+            catch { return raw; }
+            let changed = false;
+            if (synthetic && lastWrittenSequence !== undefined) {
+                ev["sequence_number"] = lastWrittenSequence + 1;
+                syntheticSequenceOffset++;
+                changed = true;
+            } else if (typeof ev["sequence_number"] === "number") {
+                const offset = syntheticSequenceOffset + (inRetry ? retrySequenceOffset ?? 0 : 0);
+                if (offset !== 0) { ev["sequence_number"] += offset; changed = true; }
+            }
+            if (typeof ev["sequence_number"] === "number") lastWrittenSequence = ev["sequence_number"];
+            return changed ? rebuildEvent(raw, ev).slice(0, -2) : raw;
+        }).join("\n\n");
         forwardedAny = true;
-        if (!res.write(Buffer.from(s, "utf8"))) {
-            return awaitDrain(res);
-        }
+        if (!res.write(Buffer.from(mapped, "utf8"))) return awaitDrain(res);
         return Promise.resolve();
     };
     // #411: keep the usage sniffed before an abort (see
@@ -4577,7 +4643,7 @@ export async function pipePluginResponsesWithStrip(
     let sawTerminal = false;
     const maybeWarnDegenerate = () => {
         if (!sawTerminal || res.destroyed || res.writableEnded) return;
-        const st = tagFilter.stats();
+        const st = textStats();
         const msg = degenerateTurnWarning({
             reason: responseStatus,
             terminalReason: "completed",
@@ -4596,7 +4662,7 @@ export async function pipePluginResponsesWithStrip(
     const maybeSummarizeStrips = () => {
         if (stripSummarized) return;
         stripSummarized = true;
-        const total = tagFilter.stats().dropCount;
+        const total = textStats().dropCount;
         if (total > 1) loggerLog("warn", `${who}[tag-echo] stripped ${total} occurrence(s) total in this response`);
     };
     // #1368: once-per-request #361 detector for the Responses pipe — see the
@@ -4611,17 +4677,96 @@ export async function pipePluginResponsesWithStrip(
         if (proseAcc.length === 0 || !session) return;
         scanModelOutputForPhantomAttachments(session.id, proseAcc);
     };
-    let lastDeltaMeta: { item_id?: unknown; output_index?: unknown } | null = null;
-    const flushTail = (after: string) => {
-        const tail = tagFilter.flush();
-        if (tail.length > 0) {
+    const flushTail = async (ev?: Record<string, unknown>): Promise<void> => {
+        const type = ev?.["type"];
+        const partKey = type === "response.output_text.done" || type === "response.content_part.done" ? textStreamKey(ev!) : undefined;
+        for (const [key, { filter, meta, named }] of textStreams) {
+            if (partKey !== undefined && key !== partKey) continue;
+            if (type === "response.output_item.done" && ev?.["output_index"] !== undefined && meta["output_index"] !== ev["output_index"]) continue;
+            const tail = filter.flush();
+            if (!tail) continue;
             visibleTextChars += tail.length;
             answerProse += tail;
-            const meta = inRetry && heldItemId !== undefined ? { item_id: heldItemId, output_index: heldOutputIndex } : (lastDeltaMeta ?? {});
+            proseAcc += tail;
+            partFor(meta).emitted += tail;
             appendReplyDelta(meta, tail);
-            return `data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n` + after;
+            await write(`${named ? "event: response.output_text.delta\n" : ""}data: ${JSON.stringify({ type: "response.output_text.delta", ...meta, delta: tail })}\n\n`, true);
         }
-        return after;
+    };
+    const prepareDeferred = (held: DeferredParts, closing: Record<string, unknown>): void => {
+        const item = closing["item"] as Record<string, unknown> | undefined;
+        const content = item?.["content"];
+        if (!Array.isArray(content)) throw new Error("multipart message missing final content");
+        const clean: (string | undefined)[] = Array(content.length).fill(undefined);
+        let totalBytes = 0;
+        for (const part of content) if (part && typeof part === "object" && typeof part.text === "string") totalBytes += Buffer.byteLength(part.text, "utf8");
+        if (totalBytes > MAX_MULTIPART_BYTES) throw new Error("multipart filter byte limit exceeded");
+        for (let start = 0; start < content.length;) {
+            if (!content[start] || typeof content[start] !== "object" || typeof content[start].text !== "string") { start++; continue; }
+            let end = start;
+            while (end < content.length && content[end] && typeof content[end] === "object" && typeof content[end].text === "string") end++;
+            let input = "";
+            const offsets: number[] = [];
+            const pieces: { part: number; first: number; prefixEnd: number; last: number; frames: { frame: DeferredFrame; first: number; last: number }[] }[] = [];
+            const boundary = (n: number) => { offsets.push(n); return offsets.length - 1; };
+            for (let partIndex = start; partIndex < end; partIndex++) {
+                const raw = content[partIndex].text as string;
+                const partMeta = { item_id: held.itemId, output_index: held.outputIndex, content_index: partIndex };
+                const prior = partSeen.get(textStreamKey(partMeta));
+                const first = boundary(input.length);
+                let assembled = prior?.raw ?? "";
+                const prefixEnd = boundary(input.length + assembled.length);
+                const frames: { frame: DeferredFrame; first: number; last: number }[] = [];
+                for (const frame of held.frames) {
+                    const e = frame.ev;
+                    const sameItem = e["item_id"] !== undefined ? e["item_id"] === held.itemId : e["output_index"] === held.outputIndex;
+                    if (!sameItem || e["type"] !== "response.output_text.delta" || Number(e["content_index"] ?? 0) !== partIndex || typeof e["delta"] !== "string") continue;
+                    const a = boundary(input.length + assembled.length);
+                    assembled += e["delta"] as string;
+                    frames.push({ frame, first: a, last: boundary(input.length + assembled.length) });
+                }
+                if (assembled !== raw) throw new Error("multipart text does not match streamed deltas");
+                input += raw;
+                pieces.push({ part: partIndex, first, prefixEnd, last: boundary(input.length), frames });
+            }
+            const filtered = stripAcpTagsWithOffsets(input, offsets, absorbInstructed === true && containsToolCallEmissionText(input), requestText);
+            for (const piece of pieces) {
+                const value = filtered.text.slice(filtered.offsets[piece.first], filtered.offsets[piece.last]);
+                clean[piece.part] = value;
+                for (const chunk of piece.frames) chunk.frame.cleanDelta = filtered.text.slice(filtered.offsets[chunk.first], filtered.offsets[chunk.last]);
+                const prior = partSeen.get(textStreamKey({ item_id: held.itemId, output_index: held.outputIndex, content_index: piece.part }));
+                if (prior && !value.startsWith(prior.emitted)) throw new Error("multipart filtered prefix already emitted differently");
+                if (textStreamKey({ item_id: held.itemId, output_index: held.outputIndex, content_index: piece.part }) === held.key) {
+                    const cleanPrefix = filtered.text.slice(filtered.offsets[piece.first], filtered.offsets[piece.prefixEnd]);
+                    if (!cleanPrefix.startsWith(prior?.emitted ?? "")) throw new Error("multipart filtered prefix already emitted differently");
+                    held.frames[0]!.tail = cleanPrefix.slice(prior?.emitted.length ?? 0);
+                    held.frames[0]!.tailKey = held.key;
+                }
+            }
+            if (filtered.text !== input) sawStrippedEcho = true;
+            start = end;
+        }
+        if (held.frames[0]!.tailKey === undefined) throw new Error("multipart missing held text part");
+        cleanItems.set(itemKey(held.itemId, held.outputIndex), clean);
+    };
+    const applyCleanItems = (ev: Record<string, unknown>): boolean => {
+        let changed = false;
+        const replaceItem = (item: Record<string, unknown>, index: unknown) => {
+            const values = cleanItems.get(itemKey(item["id"], index));
+            if (!values || !Array.isArray(item["content"])) return;
+            item["content"] = item["content"].map((part: unknown, i: number) => values[i] !== undefined && part && typeof part === "object" ? { ...(part as Record<string, unknown>), text: values[i] } : part);
+            changed = true;
+        };
+        const values = cleanItems.get(itemKey(ev["item_id"], ev["output_index"]));
+        const partIndex = Number(ev["content_index"] ?? 0);
+        if (values?.[partIndex] !== undefined && ev["type"] === "response.output_text.done") { ev["text"] = values[partIndex]; changed = true; }
+        if (values?.[partIndex] !== undefined && ev["type"] === "response.content_part.done" && ev["part"] && typeof ev["part"] === "object") {
+            ev["part"] = { ...(ev["part"] as Record<string, unknown>), text: values[partIndex] }; changed = true;
+        }
+        if (ev["item"] && typeof ev["item"] === "object") replaceItem(ev["item"] as Record<string, unknown>, ev["output_index"]);
+        const response = ev["response"] as Record<string, unknown> | undefined;
+        if (Array.isArray(response?.["output"])) response["output"].forEach((item: unknown, i: number) => { if (item && typeof item === "object") replaceItem(item as Record<string, unknown>, i); });
+        return changed;
     };
     /** Payload types whose text is reasoning surface, not an answer: upstreams
      *  that inline thinking into item.content[] (vLLM/llama.cpp reasoning_text)
@@ -4662,27 +4807,10 @@ export async function pipePluginResponsesWithStrip(
         }
         return text;
     };
-    /** Whether a serialized event must be rebuilt rather than forwarded: the
-     *  retry's ids are rewritten in the parsed event, and a processor with
-     *  nothing to strip forwards the original bytes, which would leave them
-     *  untouched. */
-    const retryRewritePending = (): boolean =>
-        inRetry && (heldItemId !== undefined || heldOutputIndex !== undefined || heldResponseId !== undefined);
-    /** While the retry stream feeds the client, the framing the FIRST attempt
-     *  opened is still open: the retry's own created/added events would hand the
-     *  client a second set of ids, so they are dropped. The retry's reasoning
-     *  surface is suppressed with them: its items were never announced (their
-     *  added is dropped), so forwarding their part frames would leak ids the
-     *  client cannot resolve (#1061). Returns true when the event was consumed. */
-    const retryFraming = (type: unknown): boolean => {
-        if (!inRetry) return false;
-        if (typeof type === "string" && type.startsWith("response.reasoning_summary_")) return true;
-        return type === "response.created" || type === "response.output_item.added" || type === "response.content_part.added";
-    };
-    // #2328 Q2/Q4 — see the chat-pipe twin. Responses-specific extras: the
-    // last completion-family status observed (a failed/incomplete status on a
-    // "truncated" stream changes the diagnosis) and how many done-family
-    // frames were still held for the degenerate-turn retry when the cut hit.
+    // A retry continues the already-created response, but its own items and
+    // content parts must be announced with their actual identities.
+    const retryFraming = (type: unknown): boolean => inRetry && (type === "response.created" || type === "response.in_progress");
+    // #2328 Q2/Q4 — Responses also records the last completion-family status.
     const buildTruncationDiag = (cause: "eof" | "read-error", readError?: unknown): TruncationDiag => ({
         cause,
         classification: buf.length > 0 && tailLooksTerminal(buf, "responses") ? "terminal-bytes-unrecognized" : "no-terminal-seen",
@@ -4712,55 +4840,31 @@ export async function pipePluginResponsesWithStrip(
             forwardedAny,
             proseChars: proseAcc.length,
             fastPathChars,
-            heldVisibleChars,
+            heldVisibleChars: doneVisibleChars,
         },
-        heldEvents: heldEvents.length,
+        heldEvents: 0,
         ...(upstreamMeta?.status !== undefined ? { upstreamStatus: upstreamMeta.status } : {}),
         ...(upstreamMeta?.contentType !== undefined ? { upstreamContentType: upstreamMeta.contentType } : {}),
         ...(safeDiagnosticId(upstreamMeta?.requestId) ? { upstreamRequestId: safeDiagnosticId(upstreamMeta?.requestId) } : {}),
         ...(safeDiagnosticId(upstreamMeta?.opencodeLogId) ? { upstreamLogId: safeDiagnosticId(upstreamMeta?.opencodeLogId) } : {}),
         ...(safeDiagnosticId(upstreamMeta?.cfRay) ? { upstreamCfRay: safeDiagnosticId(upstreamMeta?.cfRay) } : {}),
     });
-    /** Every id the retry carries is rewritten onto the first attempt's, so the
-     *  client's assembled item stays the one it already holds. */
-    const rewriteRetryIds = (ev: Record<string, unknown>): void => {
-        if (!inRetry) return;
-        if (heldItemId !== undefined) ev["item_id"] = heldItemId;
-        if (heldOutputIndex !== undefined) ev["output_index"] = heldOutputIndex;
-        // `response.output_item.*` carries the item's identity nested as `item.id`
-        // rather than `item_id`. The done event is released to the client, so
-        // without this the client watches the item it holds be replaced.
-        const item = ev["item"];
-        if (heldItemId !== undefined && item && typeof item === "object") {
-            (item as Record<string, unknown>)["id"] = heldItemId;
-        }
-        const resp = ev["response"];
-        if (!resp || typeof resp !== "object") return;
-        const r = resp as Record<string, unknown>;
-        if (heldResponseId !== undefined) r["id"] = heldResponseId;
-        const output = r["output"];
-        if (heldItemId !== undefined && Array.isArray(output)) {
-            for (const item of output) {
-                if (item && typeof item === "object") (item as Record<string, unknown>)["id"] = heldItemId;
-            }
-        }
-    };
     /** One-shot re-issue when a Responses turn reaches its completion with
      *  nothing visible: the tag-echo case, where the filter empties the only
      *  text the model emitted and the host aborts an empty completed turn.
-     *  Returns true when the retry stream took over, in which case the caller
-     *  drops the held done-family events AND the completion it came from. */
-    const retryEmptyTurn = async (status: string | undefined): Promise<boolean> => {
+     *  Returns true when the retry stream took over, dropping only the first
+     *  completion frame after closing its already-announced items. */
+    const retryEmptyTurn = async (status: string | undefined, terminal: Record<string, unknown>): Promise<boolean> => {
         // truncationRetried: one re-issue per request, total — see the chat-pipe twin.
         if (degenerateRetried || truncationRetried || refetch === undefined) return false;
         // #2303: same shape as the chat-pipe twin — visible prose ending in a
         // compression-draft closing tag with no function call is non-converged.
         // #2612: except when the request itself demands that shape (client
         // compaction summary instruction) — see the chat-pipe twin.
-        const draftTail = (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
+        const draftTail = (visibleTextChars > 0 || doneVisibleChars > 0) && !sawFunctionCall && endsWithDraftClose(proseAcc) && !requestExpectsProseSummary(requestText);
         // #3905: bare-announcement twin — see the chat-pipe twin above
         // (including why the detector reads answerProse, not proseAcc).
-        const announceTail = !draftTail && (visibleTextChars > 0 || heldVisibleChars > 0) && !sawFunctionCall && endsWithAnnouncement(answerProse) && !requestExpectsProseSummary(requestText);
+        const announceTail = !draftTail && (visibleTextChars > 0 || doneVisibleChars > 0) && !sawFunctionCall && endsWithAnnouncement(answerProse) && !requestExpectsProseSummary(requestText);
         const stalledTail = draftTail || announceTail;
         // #2756: same question as the chat-pipe twin — "did the host receive
         // ANSWER text?". Reasoning inlined into item.content[] (vLLM/
@@ -4771,7 +4875,7 @@ export async function pipePluginResponsesWithStrip(
         const answerChars = answerProse.trim().length;
         if (!stalledTail && (answerChars > 0 || sawFunctionCall)) return false;
         if (status !== "completed") {
-            if (!sawFunctionCall && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (status ${status ?? "none"} is not completed): visibleTextChars=${visibleTextChars}, heldVisibleChars=${heldVisibleChars} (#2756)`);
+            if (!sawFunctionCall && !stalledTail && answerChars === 0) log?.(`[plugin] degenerate terminal turn not retried (status ${status ?? "none"} is not completed): visibleTextChars=${visibleTextChars}, doneVisibleChars=${doneVisibleChars} (#2756)`);
             return false;
         }
         if (res.destroyed || res.writableEnded) return false;
@@ -4781,7 +4885,7 @@ export async function pipePluginResponsesWithStrip(
         // the compress loop). A draft-tail turn delivered a full handoff draft:
         // precisely the stall signal.
         if (!sawReasoning && !sawStrippedEcho && !stalledTail) {
-            log?.(`[plugin] degenerate terminal turn not retried (bare: no reasoning, no stripped echo): visibleTextChars=${visibleTextChars}, heldVisibleChars=${heldVisibleChars} (#2756)`);
+            log?.(`[plugin] degenerate terminal turn not retried (bare: no reasoning, no stripped echo): visibleTextChars=${visibleTextChars}, doneVisibleChars=${doneVisibleChars} (#2756)`);
             return false;
         }
         degenerateRetried = true;
@@ -4798,17 +4902,18 @@ export async function pipePluginResponsesWithStrip(
             return false;
         }
         if (!next) return false;
-        // The turn is NOT over: the retry carries its own terminal, and a cut in
-        // it must still raise the truncation signal (#721).
+        // The first response's items are already visible to the client. Close
+        // them before appending the retry's real items; never alias tool IDs.
+        await flushTail();
+        doneVisibleChars = 0;
+        const cleanTerminal = stripResponsesText(terminal, absorbInstructed === true && containsToolCallEmissionText(JSON.stringify(terminal)), requestText);
+        applyCleanItems(cleanTerminal);
+        const response = cleanTerminal["response"] as Record<string, unknown> | undefined;
+        firstOutput = Array.isArray(response?.["output"]) ? response["output"] : [];
+        firstOutputCount = Math.max(firstOutputCount, firstOutput.length);
         sawTerminal = false;
         responseStatus = undefined;
-        heldEvents = [];
-        heldVisibleChars = 0;
         inRetry = true;
-        // The first attempt's held filter state belongs to text the client never
-        // saw (an emptying tag echo): the retry's content is filtered from
-        // scratch, so a partial tag there cannot swallow its opening characters.
-        tagFilter.flush();
         // The first attempt is terminal and its body is drained; close the
         // reader we are abandoning rather than leaving the socket held.
         try {
@@ -4818,6 +4923,7 @@ export async function pipePluginResponsesWithStrip(
         }
         reader = next.getReader();
         decoder = new TextDecoder("utf-8");
+        lastUpstreamSequence = undefined;
         buf = "";
         return true;
     };
@@ -4854,6 +4960,12 @@ export async function pipePluginResponsesWithStrip(
         }
         return out;
     };
+    const failStream = async (code: string, message: string) => {
+        const error = { type: "error", error: { code, message } };
+        await write(`event: error\ndata: ${JSON.stringify(error)}\n\n`);
+        try { await reader.cancel(); } catch { /* already closed */ }
+        reply?.discard();
+    };
     try {
         let pendingFinal: string | null = null;
         for (;;) {
@@ -4866,7 +4978,10 @@ export async function pipePluginResponsesWithStrip(
                 // by the streaming normalizer; resolve it and re-drive the completed
                 // event through the same path below before deciding truncation.
                 const resolved = finalizeSseLineEndings(buf);
-                if (resolved === buf) break;
+                if (resolved === buf) {
+                    if (deferred) { await failStream("incomplete_multipart_stream", "upstream ended while multipart text was undecided"); return; }
+                    break;
+                }
                 buf = "";
                 pendingFinal = resolved;
             } else {
@@ -4875,14 +4990,21 @@ export async function pipePluginResponsesWithStrip(
             }
             if (pendingFinal !== null) {
                 buf = normalizeSseLineEndings(buf + pendingFinal);
+                if (deferred && !buf.includes("\n\n") && deferred.bytes + Buffer.byteLength(buf, "utf8") > MAX_MULTIPART_BYTES) {
+                    await failStream("multipart_filter_limit", "multipart filter byte limit exceeded");
+                    return;
+                }
                 let idx: number;
-                while ((idx = buf.indexOf("\n\n")) !== -1) {
-                    const rawEvent = buf.slice(0, idx);
-                    buf = buf.slice(idx + 2);
+                while (replay.length > 0 || (idx = buf.indexOf("\n\n")) !== -1) {
+                    const replayed = replay.shift();
+                    let rawEvent: string;
+                    if (replayed) rawEvent = replayed.raw;
+                    else { idx = buf.indexOf("\n\n"); rawEvent = buf.slice(0, idx); buf = buf.slice(idx + 2); }
                     const dataLines = rawEvent.split("\n").filter((l) => l.startsWith("data:"));
                     if (dataLines.length === 0) continue;
                     const jsonStr = dataLines.map((l) => l.slice(5).replace(/^ /, "")).join("\n").trim();
                     if (!jsonStr || jsonStr === "[DONE]") {
+                        if (deferred) { await failStream("incomplete_multipart_stream", "upstream terminated while multipart text was undecided"); return; }
                         if (jsonStr === "[DONE]") {
                             diagEvents++;
                             diagPushType("[DONE]");
@@ -4895,6 +5017,7 @@ export async function pipePluginResponsesWithStrip(
                     try {
                         ev = JSON.parse(jsonStr) as Record<string, unknown>;
                     } catch {
+                        if (deferred) { await failStream("invalid_multipart_stream", "unparseable event while multipart text was undecided"); return; }
                         diagEvents++;
                         diagUnparseable++;
                         diagPushType("unparseable");
@@ -4903,11 +5026,86 @@ export async function pipePluginResponsesWithStrip(
                         await write(rawEvent + "\n\n");
                         continue;
                     }
-                    diagEvents++;
-                    if (typeof ev["type"] === "string") diagPushType(ev["type"] as string);
-                    const sample = usageFromSseEvent(ev);
-                    if (sample) mergeUsageSample(acc, sample);
+                    if (!replayed && typeof ev["sequence_number"] === "number") {
+                        const sequence = ev["sequence_number"];
+                        if (lastUpstreamSequence !== undefined && sequence < lastUpstreamSequence) {
+                            const message = `upstream sequence_number ${sequence} regressed below ${lastUpstreamSequence}`;
+                            await failStream("invalid_stream_sequence", message);
+                            return;
+                        }
+                        lastUpstreamSequence = sequence;
+                    }
+                    if (!replayed) {
+                        diagEvents++;
+                        if (typeof ev["type"] === "string") diagPushType(ev["type"] as string);
+                        const sample = usageFromSseEvent(ev);
+                        if (sample) mergeUsageSample(acc, sample);
+                    }
                     const type = ev["type"];
+                    if (inRetry && !replayed) {
+                        if (retrySequenceOffset === undefined && typeof ev["sequence_number"] === "number" && lastWrittenSequence !== undefined) {
+                            retrySequenceOffset = lastWrittenSequence + 1 - syntheticSequenceOffset - ev["sequence_number"];
+                        }
+                        if (typeof ev["output_index"] === "number") ev["output_index"] += firstOutputCount;
+                        if (ev["response_id"] !== undefined && heldResponseId !== undefined) ev["response_id"] = heldResponseId;
+                        const response = ev["response"] as Record<string, unknown> | undefined;
+                        if (response && typeof response === "object") {
+                            if (heldResponseId !== undefined) response["id"] = heldResponseId;
+                            if ((type === "response.completed" || type === "response.failed" || type === "response.incomplete") && Array.isArray(response["output"])) {
+                                response["output"] = [...firstOutput, ...response["output"]];
+                            }
+                        }
+                        rawEvent = rebuildEvent(rawEvent, ev).slice(0, -2);
+                    }
+                    if (deferred) {
+                        deferred.bytes += Buffer.byteLength(rawEvent, "utf8");
+                        deferred.frames.push(replayed ?? { raw: rawEvent, ev });
+                        if (deferred.bytes > MAX_MULTIPART_BYTES || deferred.frames.length > MAX_MULTIPART_FRAMES) {
+                            await failStream("multipart_filter_limit", "multipart filter buffer limit exceeded"); return;
+                        }
+                        const item = ev["item"] as Record<string, unknown> | undefined;
+                        const sameItem = item?.["id"] !== undefined ? item["id"] === deferred.itemId : ev["output_index"] === deferred.outputIndex;
+                        if (type === "response.output_item.done" && sameItem) {
+                            try { prepareDeferred(deferred, ev); }
+                            catch { await failStream("invalid_multipart_stream", "multipart filter could not safely attribute text"); return; }
+                            replay.unshift(...deferred.frames);
+                            deferred = undefined;
+                        } else if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
+                            await failStream("incomplete_multipart_stream", "response ended before multipart message closed"); return;
+                        }
+                        continue;
+                    }
+                    if (replayed?.tailKey !== undefined) {
+                        const stream = textStreams.get(replayed.tailKey);
+                        stream?.filter.flush();
+                        if (replayed.tail && stream) {
+                            const tail = replayed.tail;
+                            visibleTextChars += tail.length;
+                            answerProse += tail;
+                            proseAcc += tail;
+                            partFor(stream.meta).emitted += tail;
+                            appendReplyDelta(stream.meta, tail);
+                            await write(`${stream.named ? "event: response.output_text.delta\n" : ""}data: ${JSON.stringify({ type: "response.output_text.delta", ...stream.meta, delta: tail })}\n\n`, true);
+                        }
+                        delete replayed.tailKey;
+                        delete replayed.tail;
+                    }
+                    const pending = type === "response.output_text.done" && textStreams.get(textStreamKey(ev))?.filter.pending()
+                        ? [textStreamKey(ev), textStreams.get(textStreamKey(ev))!] as const
+                        : type === "response.output_text.delta"
+                            ? [...textStreams].find(([key, stream]) => key !== textStreamKey(ev) && stream.filter.pending())
+                            : undefined;
+                    if (pending) {
+                        const [key, stream] = pending;
+                        deferred = { itemId: stream.meta["item_id"], outputIndex: stream.meta["output_index"], key, frames: [replayed ?? { raw: rawEvent, ev }], bytes: Buffer.byteLength(rawEvent, "utf8") };
+                        if (deferred.bytes > MAX_MULTIPART_BYTES) { await failStream("multipart_filter_limit", "multipart filter byte limit exceeded"); return; }
+                        continue;
+                    }
+                    if (replayed?.cleanDelta !== undefined) {
+                        ev["delta"] = replayed.cleanDelta;
+                        rawEvent = rebuildEvent(rawEvent, ev).slice(0, -2);
+                    }
+                    if (applyCleanItems(ev)) rawEvent = rebuildEvent(rawEvent, ev).slice(0, -2);
                     if (typeof type === "string") {
                         if (type.startsWith("response.reasoning")) sawReasoning = true;
                         if (type === "response.output_item.added" || type === "response.output_item.done") {
@@ -4928,13 +5126,9 @@ export async function pipePluginResponsesWithStrip(
                         const resp = ev["response"] as Record<string, unknown> | undefined;
                         if (resp && typeof resp["status"] === "string") responseStatus = resp["status"] as string;
                         if (!inRetry) {
-                            // The ids the client holds are the first attempt's: the
-                            // retry is reframed onto them (see rewriteRetryIds).
                             if (type === "response.created" && resp && resp["id"] !== undefined) heldResponseId = resp["id"];
-                            if (type === "response.output_item.added") {
-                                const added = ev["item"] as Record<string, unknown> | undefined;
-                                if (added && added["id"] !== undefined) heldItemId = added["id"];
-                                if (ev["output_index"] !== undefined) heldOutputIndex = ev["output_index"];
+                            if (typeof ev["output_index"] === "number" && Number.isInteger(ev["output_index"]) && ev["output_index"] >= 0) {
+                                firstOutputCount = Math.max(firstOutputCount, ev["output_index"] + 1);
                             }
                         }
                     }
@@ -4958,14 +5152,11 @@ export async function pipePluginResponsesWithStrip(
                         // text still feeds proseAcc so degenerate-turn
                         // accounting sees it.
                         proseAcc += responsesEventText(ev);
-                        await write(flushArgTails() + flushTail(rawEvent + "\n\n"));
+                        await write(flushArgTails() + rawEvent + "\n\n");
                         continue;
                     }
                     if (type === "response.output_text.done" || type === "response.content_part.done" || type === "response.output_item.done") {
-                        // HELD until the completion event decides the turn (see
-                        // retryEmptyTurn): releasing it earlier would hand the
-                        // client the echo's own text exactly when the retry is
-                        // about to replace it.
+                        await flushTail(ev);
                         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
@@ -4973,56 +5164,30 @@ export async function pipePluginResponsesWithStrip(
                         const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
-                        let rebuild = hadEchoText || retryRewritePending();
+                        const rebuild = hadEchoText;
                         if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
-                        rewriteRetryIds(evOut);
+                        applyCleanItems(evOut);
                         if (reply && type === "response.output_item.done" && evOut["item"] && typeof evOut["item"] === "object") replyItems.set(Number(evOut["output_index"] ?? 0), evOut["item"] as Record<string, unknown>);
                         const doneText = responsesEventText(evOut, true);
-                        heldVisibleChars += doneText.length;
+                        doneVisibleChars += doneText.length;
                         answerProse += doneText;
                         proseAcc += doneText;
-                        heldEvents.push(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
-                        continue;
-                    }
-                    if (type === "response.output_item.added") {
-                        // Everything still held belongs to items upstream opened
-                        // before this frame, and strict clients require
-                        // done(itemN) before added(itemN+1) — opencode v2 hard-
-                        // errors on a new reasoning item while the previous one
-                        // is still open (#1061). Flush tails first: a pending
-                        // tag/arg tail belongs to the previous item's text and
-                        // must precede that item's held done. heldVisibleChars
-                        // is kept — flushed text still counts against the
-                        // empty-turn gate.
-                        let out = flushArgTails() + flushTail("");
-                        for (const held of heldEvents) out += held;
-                        heldEvents = [];
-                        await write(out + rawEvent + "\n\n");
+                        await write(rebuild ? rebuildEvent(rawEvent, evOut) : rawEvent + "\n\n");
                         continue;
                     }
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
-                        if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined)) {
-                            // The retry took over: this attempt's held family and
-                            // its own completion frame are dropped together. Arg
-                            // streams are empty here by construction — a function
-                            // call would have blocked the retry via sawFunctionCall.
+                        if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined, ev)) {
+                            // Tool calls block this retry, so no tool can be replayed.
                             for (const s of argStreams.values()) s.filter.flush();
                             argStreams.clear();
-                            heldEvents = [];
-                            heldVisibleChars = 0;
-                            replyItems.clear();
                             continue;
                         }
-                        const tailFrame = flushTail("");
-                        if (tailFrame.length > 0) await write(tailFrame);
+                        await flushTail();
                         const argTail = flushArgTails();
                         if (argTail.length > 0) await write(argTail);
-                        for (const held of heldEvents) await write(held);
-                        heldEvents = [];
-                        heldVisibleChars = 0;
-                        // The completion frame itself closes the turn: strip it if it
-                        // carries echoed text, rewrite retry ids onto the first attempt's.
+                        doneVisibleChars = 0;
+                        // The completion frame itself closes the turn; strip echoed text.
                         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
@@ -5030,9 +5195,9 @@ export async function pipePluginResponsesWithStrip(
                         const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
-                        let rebuild = hadEchoText || retryRewritePending();
+                        const rebuild = hadEchoText;
                         if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
-                        rewriteRetryIds(evOut);
+                        applyCleanItems(evOut);
                         if (type === "response.completed") {
                             const response = evOut["response"] as Record<string, unknown> | undefined;
                             const output = Array.isArray(response?.["output"]) && response["output"].length ? response["output"] : [...replyItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
@@ -5050,6 +5215,9 @@ export async function pipePluginResponsesWithStrip(
                     }
                     if (type === "response.output_text.delta" && typeof ev["delta"] === "string") {
                         const delta = ev["delta"] as string;
+                        const originalDelta = replayed?.ev["delta"];
+                        partFor(ev).raw += typeof originalDelta === "string" ? originalDelta : delta;
+                        if (replayed?.cleanDelta !== undefined && delta.length === 0) continue;
                         if (delta.length === 0) {
                             await write(rawEvent + "\n\n");
                             continue;
@@ -5057,23 +5225,19 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field emission head (m00885): the filter's
                         // field-start hold must see the first bytes. Degenerate
                         // close (#2190) rides the same routing.
-                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
+                        if (replayed?.cleanDelta !== undefined || (!mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !textStreams.get(textStreamKey(ev))?.filter.pending())) {
                             proseAcc += delta;
                             visibleTextChars += delta.length;
                             fastPathChars += delta.length;
                             answerProse += delta;
+                            partFor(ev).emitted += delta;
                             appendReplyDelta(ev, delta);
                             // #2190: residue audit — see the twin above.
                             if (delta.length > 0 && containsEchoResidue(delta)) loggerLog("warn", `[tag-echo] fast path forwarded echo-residue-shaped bytes (#2190): ${delta.slice(0, 80).replace(/\n/g, " ")}`);
                             await write(rawEvent + "\n\n");
                             continue;
                         }
-                        const clean = tagFilter.push(delta);
-                        lastDeltaMeta = { item_id: ev["item_id"], output_index: ev["output_index"] };
-                        if (!inRetry && heldItemId === undefined && ev["item_id"] !== undefined) {
-                            heldItemId = ev["item_id"];
-                            heldOutputIndex = ev["output_index"];
-                        }
+                        const clean = textStreamFor(ev, rawEvent).filter.push(delta);
                         if (clean.length === 0) {
                             sawStrippedEcho = true;
                             continue;
@@ -5081,13 +5245,13 @@ export async function pipePluginResponsesWithStrip(
                         visibleTextChars += clean.length;
                         proseAcc += clean;
                         answerProse += clean;
+                        partFor(ev).emitted += clean;
                         appendReplyDelta(ev, clean);
-                        if (clean === delta && !retryRewritePending()) {
+                        if (clean === delta) {
                             await write(rawEvent + "\n\n");
                             continue;
                         }
                         const rebuilt = { ...ev, delta: clean };
-                        rewriteRetryIds(rebuilt);
                         await write(rebuildEvent(rawEvent, rebuilt));
                         continue;
                     }
@@ -5116,8 +5280,9 @@ export async function pipePluginResponsesWithStrip(
         // Stream cut without a done-family event: flush whatever the tag
         // filter still holds so prose is never silently lost.
         if (!res.destroyed && !res.writableEnded) {
-            const rest = flushArgTails() + flushTail("");
+            const rest = flushArgTails();
             if (rest.length > 0) await write(rest);
+            await flushTail();
         }
         maybeWarnDegenerate();
         maybeWarnProtocolFragment();
@@ -5147,13 +5312,18 @@ export async function pipePluginResponsesWithStrip(
             if (replyCompleted) reply?.save();
             return;
         }
+        if (deferred) {
+            await failStream("incomplete_multipart_stream", "upstream failed while multipart text was undecided");
+            return;
+        }
         // #721: upstream read failed while the client is still connected —
         // deliver the in-band truncation signal instead of rethrowing into
         // the top-level handler, which would close the stream bare. Flush
         // held tag tails first so partial prose is never silently lost.
         try {
-            const rest = flushArgTails() + flushTail("");
+            const rest = flushArgTails();
             if (rest.length > 0) await write(rest);
+            await flushTail();
         } catch {
             /* client half-gone; the emission below is best-effort too */
         }

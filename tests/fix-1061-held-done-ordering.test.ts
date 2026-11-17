@@ -79,14 +79,14 @@ function itemId(ev: Record<string, unknown>): string | undefined {
     return typeof ev["item_id"] === "string" ? (ev["item_id"] as string) : undefined;
 }
 
-function reasoningPart(itemId_: string, index: number, phase: "added" | "delta" | "done", text: string): string {
+function reasoningPart(itemId_: string, index: number, phase: "added" | "delta" | "done", text: string, outputIndex = 0): string {
     if (phase === "added") {
-        return sse("response.reasoning_summary_part.added", { item_id: itemId_, output_index: 0, summary_index: index, part: { type: "summary_text", text: "" } });
+        return sse("response.reasoning_summary_part.added", { item_id: itemId_, output_index: outputIndex, summary_index: index, part: { type: "summary_text", text: "" } });
     }
     if (phase === "delta") {
-        return sse("response.reasoning_summary_text.delta", { item_id: itemId_, output_index: 0, summary_index: index, delta: text });
+        return sse("response.reasoning_summary_text.delta", { item_id: itemId_, output_index: outputIndex, summary_index: index, delta: text });
     }
-    return sse("response.reasoning_summary_part.done", { item_id: itemId_, output_index: 0, summary_index: index, text });
+    return sse("response.reasoning_summary_part.done", { item_id: itemId_, output_index: outputIndex, summary_index: index, text });
 }
 
 /** A fully legal upstream turn: two interleaved reasoning items, then the
@@ -100,9 +100,9 @@ function multiReasoningTurn(): string[] {
         reasoningPart("rs_1", 0, "done", "thinking a"),
         sse("response.output_item.done", { output_index: 0, item: { id: "rs_1", type: "reasoning", status: "completed", encrypted_content: "enc_a" } }),
         sse("response.output_item.added", { output_index: 1, item: { id: "rs_2", type: "reasoning", status: "in_progress" } }),
-        reasoningPart("rs_2", 0, "added", ""),
-        reasoningPart("rs_2", 0, "delta", "thinking b"),
-        reasoningPart("rs_2", 0, "done", "thinking b"),
+        reasoningPart("rs_2", 0, "added", "", 1),
+        reasoningPart("rs_2", 0, "delta", "thinking b", 1),
+        reasoningPart("rs_2", 0, "done", "thinking b", 1),
         sse("response.output_item.done", { output_index: 1, item: { id: "rs_2", type: "reasoning", status: "completed", encrypted_content: "enc_b" } }),
         sse("response.output_item.added", { output_index: 2, item: { id: "msg_1", type: "message", role: "assistant", content: [] } }),
         sse("response.content_part.added", { item_id: "msg_1", output_index: 2, part: { type: "output_text", text: "" } }),
@@ -138,8 +138,9 @@ test("#1061: the early release does not weaken the empty-turn retry gate", async
                 sse("response.content_part.added", { item_id: "item_2", output_index: 0, part: { type: "output_text", text: "" } }),
                 sse("response.output_text.delta", { item_id: "item_2", output_index: 0, delta: "recovered after the nudge" }),
                 sse("response.output_text.done", { item_id: "item_2", output_index: 0, text: "recovered after the nudge" }),
+                sse("response.content_part.done", { item_id: "item_2", output_index: 0, part: { type: "output_text", text: "recovered after the nudge" } }),
                 sse("response.output_item.done", { output_index: 0, item: { id: "item_2", type: "message", content: [{ type: "output_text", text: "recovered after the nudge" }] } }),
-                sse("response.completed", { response: { id: "resp_2", status: "completed", output: [] } }),
+                sse("response.completed", { response: { id: "resp_2", status: "completed", output: [{ id: "item_2", type: "message", content: [{ type: "output_text", text: "recovered after the nudge" }] }] } }),
             ]),
         );
     };
@@ -156,7 +157,9 @@ test("#1061: the early release does not weaken the empty-turn retry gate", async
         sse("response.content_part.added", { item_id: "msg_1", output_index: 1, part: { type: "output_text", text: "" } }),
         sse("response.output_text.delta", { item_id: "msg_1", output_index: 1, delta: `${TAG_OPEN}m00155${TAG_CLOSE}` }),
         sse("response.output_text.done", { item_id: "msg_1", output_index: 1, text: `${TAG_OPEN}m00155${TAG_CLOSE}` }),
-        sse("response.completed", { response: { id: "resp_1", status: "completed", output: [] } }),
+        sse("response.content_part.done", { item_id: "msg_1", output_index: 1, part: { type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` } }),
+        sse("response.output_item.done", { output_index: 1, item: { id: "msg_1", type: "message", content: [{ type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` }] } }),
+        sse("response.completed", { response: { id: "resp_1", status: "completed", output: [{ id: "rs_1", type: "reasoning" }, { id: "msg_1", type: "message", content: [{ type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` }] }] } }),
     ];
     await pipePluginResponsesWithStrip(streamOf(attempt1), makeRes(out), makeSession(), undefined, refetch);
     const text = out.join("");
@@ -170,13 +173,14 @@ test("#1061: the early release does not weaken the empty-turn retry gate", async
     assert.ok(doneRs1 < addedMsg, "done(rs_1) must precede added(msg_1)");
     const retryDelta = fs.find((ev) => ev["type"] === "response.output_text.delta" && ev["delta"] === "recovered after the nudge");
     assert.ok(retryDelta, "the retry's prose reaches the client");
-    assert.equal(retryDelta?.["item_id"], "msg_1", "the retry is reframed onto the item id the client holds");
-    assert.ok(!text.includes("item_2") && !text.includes("resp_2"), "no retry-side ids leak");
+    assert.equal(retryDelta?.["item_id"], "item_2", "the retry preserves its own item identity");
+    assert.equal(retryDelta?.["output_index"], 2, "the retry follows both first-attempt items");
+    assert.ok(!text.includes("resp_2"), "the retry does not open a second response");
     assert.equal(fs.filter((ev) => ev["type"] === "response.completed").length, 1, "one turn, one terminal");
-    assert.equal(fs.filter((ev) => ev["type"] === "response.output_item.added" && itemId(ev) === "msg_1").length, 1, "the retry's own added stays dropped");
+    assert.equal(fs.filter((ev) => ev["type"] === "response.output_item.added" && itemId(ev) === "item_2").length, 1, "the retry item is announced");
 });
 
-test("#1061: the retry stream's own reasoning surface carries no leaked ids", async () => {
+test("#1061: the retry stream's reasoning has a complete distinct lifecycle", async () => {
     const out: string[] = [];
     let calls = 0;
     const refetch = () => {
@@ -193,8 +197,9 @@ test("#1061: the retry stream's own reasoning surface carries no leaked ids", as
                 sse("response.content_part.added", { item_id: "item_2", output_index: 1, part: { type: "output_text", text: "" } }),
                 sse("response.output_text.delta", { item_id: "item_2", output_index: 1, delta: "recovered after the nudge" }),
                 sse("response.output_text.done", { item_id: "item_2", output_index: 1, text: "recovered after the nudge" }),
+                sse("response.content_part.done", { item_id: "item_2", output_index: 1, part: { type: "output_text", text: "recovered after the nudge" } }),
                 sse("response.output_item.done", { output_index: 1, item: { id: "item_2", type: "message", content: [{ type: "output_text", text: "recovered after the nudge" }] } }),
-                sse("response.completed", { response: { id: "resp_2", status: "completed", output: [] } }),
+                sse("response.completed", { response: { id: "resp_2", status: "completed", output: [{ id: "rs_9", type: "reasoning" }, { id: "item_2", type: "message", content: [{ type: "output_text", text: "recovered after the nudge" }] }] } }),
             ]),
         );
     };
@@ -204,15 +209,18 @@ test("#1061: the retry stream's own reasoning surface carries no leaked ids", as
         sse("response.content_part.added", { item_id: "item_1", output_index: 0, part: { type: "output_text", text: "" } }),
         sse("response.output_text.delta", { item_id: "item_1", output_index: 0, delta: `${TAG_OPEN}m00155${TAG_CLOSE}` }),
         sse("response.output_text.done", { item_id: "item_1", output_index: 0, text: `${TAG_OPEN}m00155${TAG_CLOSE}` }),
-        sse("response.completed", { response: { id: "resp_1", status: "completed", output: [] } }),
+        sse("response.content_part.done", { item_id: "item_1", output_index: 0, part: { type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` } }),
+        sse("response.output_item.done", { output_index: 0, item: { id: "item_1", type: "message", content: [{ type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` }] } }),
+        sse("response.completed", { response: { id: "resp_1", status: "completed", output: [{ id: "item_1", type: "message", content: [{ type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` }] }] } }),
     ];
     await pipePluginResponsesWithStrip(streamOf(attempt1), makeRes(out), makeSession(), undefined, refetch);
     const text = out.join("");
     assert.equal(calls, 1, "the echo-only turn is still retried");
-    // The retry's reasoning item was never announced to the client (its added
-    // is dropped), so its part/delta/done frames must be suppressed rather than
-    // handed over with an id the client cannot resolve.
-    assert.ok(!text.includes("rs_9"), `no retry reasoning id may leak, got: ${text}`);
-    assert.ok(!text.includes("retry thinking"), "the unannounced reasoning text is suppressed, not mis-attributed");
+    const events = frames(text);
+    const added = events.findIndex((ev) => ev["type"] === "response.output_item.added" && itemId(ev) === "rs_9");
+    const delta = events.findIndex((ev) => ev["type"] === "response.reasoning_summary_text.delta" && itemId(ev) === "rs_9");
+    const done = events.findIndex((ev) => ev["type"] === "response.output_item.done" && itemId(ev) === "rs_9");
+    assert.ok(added >= 0 && added < delta && delta < done, "retry reasoning is announced, streamed and closed");
+    assert.equal(events[delta]?.["output_index"], 1, "retry reasoning follows the first message");
     assert.ok(text.includes("recovered after the nudge"), "the retry's message content still lands");
 });

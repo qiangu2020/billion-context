@@ -257,11 +257,8 @@ test("the continuation retry body carries the nudge as a trailing user turn", ()
     assert.equal(injectContinuationNudge("openai", "{not json"), null);
 });
 
-// The Responses pipe carries the same defect for omp's codex subagent turns,
-// but its terminal is a FAMILY (output_text.done, content_part.done,
-// output_item.done) decided by response.completed, and every event carries ids
-// the client already holds. So the retry holds that family until the completion
-// decides, and reframes the retry onto those ids: the client sees one turn.
+// A retry continues one response, closes the first message, and announces the
+// retry's own message rather than aliasing its id onto the first item.
 function responsesEchoOnlyTurn(): string[] {
     return [
         sse("response.created", { type: "response.created", response: { id: "resp_1", status: "in_progress" } }),
@@ -269,6 +266,8 @@ function responsesEchoOnlyTurn(): string[] {
         sse("response.content_part.added", { type: "response.content_part.added", item_id: "item_1", output_index: 0, part: { type: "output_text", text: "" } }),
         sse("response.output_text.delta", { type: "response.output_text.delta", item_id: "item_1", output_index: 0, delta: `${TAG_OPEN}m00155${TAG_CLOSE}` }),
         sse("response.output_text.done", { type: "response.output_text.done", item_id: "item_1", output_index: 0, text: `${TAG_OPEN}m00155${TAG_CLOSE}` }),
+        sse("response.content_part.done", { type: "response.content_part.done", item_id: "item_1", output_index: 0, part: { type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` } }),
+        sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "item_1", type: "message", content: [{ type: "output_text", text: `${TAG_OPEN}m00155${TAG_CLOSE}` }] } }),
         sse("response.completed", {
             type: "response.completed",
             response: {
@@ -287,8 +286,7 @@ function responsesProseTurn(text: string, responseId = "resp_2", itemId = "item_
         sse("response.content_part.added", { type: "response.content_part.added", item_id: itemId, output_index: 0, part: { type: "output_text", text: "" } }),
         sse("response.output_text.delta", { type: "response.output_text.delta", item_id: itemId, output_index: 0, delta: text }),
         sse("response.output_text.done", { type: "response.output_text.done", item_id: itemId, output_index: 0, text }),
-        // The frame that carries the item's identity NESTED rather than as
-        // `item_id`: it reaches the client, so it must be rewritten too.
+        sse("response.content_part.done", { type: "response.content_part.done", item_id: itemId, output_index: 0, part: { type: "output_text", text } }),
         sse("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: itemId, type: "message", content: [{ type: "output_text", text }] } }),
         sse(status === "completed" ? "response.completed" : "response.failed", {
             type: status === "completed" ? "response.completed" : "response.failed",
@@ -314,10 +312,15 @@ test("plugin responses retries once when the turn's only text was a stripped ech
     assert.equal(responsesDeltas(text), "recovered after the nudge", "the retry's prose is what the client assembles");
     assert.equal((text.match(/"type":"response\.created"/g) ?? []).length, 1, "the retry does not open a second response");
     assert.equal((text.match(/"type":"response\.completed"/g) ?? []).length, 1, "one turn, one terminal");
-    assert.equal((text.match(/"type":"response\.output_item\.added"/g) ?? []).length, 1, "the retry's own added events are dropped");
+    const events = text.split("\n").filter((line) => line.startsWith("data:")).map((line) => JSON.parse(line.slice(5)) as Record<string, unknown>);
+    assert.equal(events.filter((event) => event["type"] === "response.output_item.added").length, 2, "both message items are announced");
     assert.ok(!text.includes("m00155"), "the echoed tag never leaks");
-    assert.ok(!text.includes("item_2") && !text.includes("resp_2"), `the retry's ids are rewritten onto the client's, got: ${text}`);
-    assert.ok(text.includes('"item_id":"item_1"'), "the retry's deltas carry the item id the client already holds");
+    assert.ok(!text.includes("resp_2"), "the retry continues the first response");
+    const retryDelta = events.find((event) => event["type"] === "response.output_text.delta");
+    assert.equal(retryDelta?.["item_id"], "item_2");
+    assert.equal(retryDelta?.["output_index"], 1);
+    const terminal = events.find((event) => event["type"] === "response.completed")?.["response"] as { output: Array<{ id: string }> };
+    assert.deepEqual(terminal.output.map((item) => item.id), ["item_1", "item_2"]);
 });
 
 test("plugin responses releases the held done-family events on a healthy turn", async () => {
